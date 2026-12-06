@@ -6,7 +6,7 @@
 # linux-surface only publishes x86_64 binaries right now.
 
 pkgname=iptsd
-pkgver=3.1.0
+pkgver=3.1.1
 pkgrel=1
 pkgdesc='Userspace daemon for Intel Precise Touch & Stylus'
 arch=('x86_64' 'aarch64')
@@ -34,7 +34,7 @@ backup=(
 )
 
 source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
-sha256sums=('af0aab95387a5107dfa8ac1ef90a29289f6b9d06e1a59121c9e5e732b27a266c')
+sha256sums=('914b2618bd1019fd3d64851aa24284d49c76d7cdf9f2db8a7ddb0ab79db95b41')
 
 build() {
 	cd "$pkgname-$pkgver"
