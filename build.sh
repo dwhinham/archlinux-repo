@@ -43,6 +43,31 @@ sudo -u builduser --preserve-env=CCACHE_DIR ccache --show-stats || true
 chmod -R a+rX "$CCACHE_DIR"
 
 cd "$PKGDEST"
+
+# Keep the newest two builds of each package.
+KEEP=2
+declare -A builds
+for f in *.pkg.tar.zst; do
+	name=${f%-*-*-*}
+	builds[$name]+="$f"$'\n'
+done
+for name in "${!builds[@]}"; do
+	sorted=()
+	while read -r f; do
+		[[ -n $f ]] || continue
+		v=${f#"$name"-}; v=${v%-*}
+		for (( i = 0; i < ${#sorted[@]}; i++ )); do
+			w=${sorted[i]#"$name"-}; w=${w%-*}
+			(( $(vercmp "$v" "$w") > 0 )) && break
+		done
+		sorted=("${sorted[@]:0:i}" "$f" "${sorted[@]:i}")
+	done <<< "${builds[$name]}"
+	for f in "${sorted[@]:KEEP}"; do
+		echo "Pruning $f"
+		rm -f "$f" "$f.sig"
+	done
+done
+
 sudo -u builduser repo-add --sign --prevent-downgrade dwhinham.db.tar.gz ./*.pkg.tar.zst
 
 # Release assets cannot be symlinks.
