@@ -61,3 +61,13 @@ jobs:
         run: |
           gh release create aarch64 --title "Packages (aarch64)" --notes "" || true
           gh release upload aarch64 out/* --clobber
+
+      - name: Prune old packages
+        run: |
+          gh release view aarch64 --json assets -q '.assets[].name' |
+            grep -E '\.pkg\.tar\.zst(\.sig)?$' |
+            while read -r asset; do
+              [[ -e out/$asset ]] && continue
+              echo "Deleting $asset"
+              gh release delete-asset aarch64 "$asset" --yes
+            done
