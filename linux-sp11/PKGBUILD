@@ -2,7 +2,7 @@
 #
 # The Arch Linux Ports aarch64 linux PKGBUILD, from
 # https://gitlab.archlinux.org/bschnei/linux (branch aarch64), changed only
-# where it has to be: the source is a tarball of the Surface Pro 11 tree.
+# where it has to be: the source is a shallow fetch of the Surface Pro 11 tree.
 #
 # config.aarch64 is theirs, unchanged.
 #
@@ -24,6 +24,7 @@ makedepends=(
   binutils
   cpio
   gettext
+  'git>=2.49'  # clone --revision
   glibc
   libelf
   libgcc
@@ -51,15 +52,11 @@ options=(
   !debug
   !strip
 )
-# GitHub generates this archive from the commit, so the tree already has
-# Arch's patch and the Surface queue applied. A git source would mirror 6 GB
-# of history to produce the same thing.
+# The tree is fetched in prepare(), shallow at $_commit, and already has Arch's
+# patch and the Surface queue applied. A git source would mirror 6 GB of
+# history, and GitHub rate-limits the archive tarballs for CI runners.
 _srcname=$pkgbase-$_commit
-source=(
-  "$_srcname.tar.gz::$url/archive/$_commit.tar.gz"
-)
 source_aarch64=(config.aarch64)
-b2sums=('SKIP')
 b2sums_aarch64=('2c9899212433157a7b0d0a4328919677d2721a726b9830dc36a214367e3a55c177b13ebfa9346c6c108df84fabcc436e07d1931df909942752479b2ac11bfa6c')
 
 export KBUILD_BUILD_HOST=archlinux
@@ -67,7 +64,11 @@ export KBUILD_BUILD_USER=$pkgbase
 export KBUILD_BUILD_TIMESTAMP="$(date -Ru${SOURCE_DATE_EPOCH:+d @$SOURCE_DATE_EPOCH})"
 
 prepare() {
+  echo "Fetching $url at $_commit..."
+  git clone -q --depth 1 --revision="$_commit" "$url" $_srcname
   cd $_srcname
+  # LOCALVERSION_AUTO would append -g<commit> to the release in a git tree
+  rm -rf .git
 
   echo "Setting version..."
   echo "-$pkgrel" > localversion.10-pkgrel
