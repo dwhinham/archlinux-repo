@@ -9,11 +9,12 @@
 # Upstream maintainer: Jan Alexander Steffens (heftig) <heftig@archlinux.org>
 
 pkgbase=linux-sp11
-pkgver=7.3.4.arch1
+pkgver=7.3.10.arch1
 pkgrel=1
 pkgdesc='Surface Pro 11 Linux'
 url='https://github.com/dwhinham/linux-sp11'
-_commit=46bb6beace94874a3ec602bfb83e6f87995bc5d0
+_commit=74ee27b69e09136a13ac0eb887c6f99cab1f7926
+
 arch=(
   aarch64
 )
@@ -58,8 +59,8 @@ source=(
   "$_srcname.tar.gz::$url/archive/$_commit.tar.gz"
 )
 source_aarch64=(config.aarch64)
-sha256sums=('SKIP')
-sha256sums_aarch64=('e2182ed73234ccf4393a1f677b59772c7ae99ba9ffb64a64c35036c997c4a46f')
+b2sums=('SKIP')
+b2sums_aarch64=('2c9899212433157a7b0d0a4328919677d2721a726b9830dc36a214367e3a55c177b13ebfa9346c6c108df84fabcc436e07d1931df909942752479b2ac11bfa6c')
 
 export KBUILD_BUILD_HOST=archlinux
 export KBUILD_BUILD_USER=$pkgbase
@@ -85,8 +86,11 @@ prepare() {
   echo "Setting config..."
   cp ../config.$CARCH .config
 
-  # Enable HID-over-SPI
-  scripts/config --module SPI_HID --module SPI_HID_OF
+  # HID-over-SPI, the PMIC5 Gen3 ADC the PMIC temp-alarms need, QCE so the
+  # interconnects reach sync_state (algos stay unregistered by default), and
+  # the ADSP standby message that stops its power-limits timer in sleep
+  scripts/config --module SPI_HID --module SPI_HID_OF --module QCOM_SPMI_ADC5_GEN3 \
+    --module CRYPTO_DEV_QCE --module QCOM_ADSP_PWR_LMTS
 
   make olddefconfig
   diff -u ../config.$CARCH .config || :
