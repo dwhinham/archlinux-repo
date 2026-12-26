@@ -1,0 +1,25 @@
+# Maintainer: Dale Whinham <daleyo@gmail.com>
+
+# Bluetooth pairing for the Surface Pro Flex Keyboard and Slim Pen 2.
+# sp11-bt-pair pairs them natively through the keyboard connector, like
+# Windows does, which needs the LE legacy OOB support in linux-sp11.
+# sp11-bt-import-win instead imports the bonds Windows made, for dual boot,
+# based on bt-ble-from-windows.py by surox (dwhinham/archiso-aarch64-sp11#44).
+
+pkgname=sp11-bt-tools
+pkgver=20261213
+pkgrel=1
+pkgdesc='Pair the Surface Pro Flex Keyboard and Slim Pen 2 over Bluetooth'
+arch=('any')
+url='https://github.com/dwhinham/archlinux-repo'
+license=('GPL-3.0-or-later')
+groups=('sp11')
+depends=('bluez' 'bluez-utils' 'hivex' 'python' 'sudo' 'systemd')
+source=('sp11-bt-pair'
+        'sp11-bt-import-win')
+sha256sums=('SKIP' 'SKIP')
+
+package() {
+	install -Dm755 sp11-bt-pair "$pkgdir/usr/bin/sp11-bt-pair"
+	install -Dm755 sp11-bt-import-win "$pkgdir/usr/bin/sp11-bt-import-win"
+}

@@ -1,0 +1,312 @@
+#!/usr/bin/python3 -I
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Pair the Surface Pro Flex Keyboard and Slim Pen 2 through the keyboard connector.
+
+Needs Privacy = device in /etc/bluetooth/main.conf. For dual boot with Windows,
+use sp11-bt-import-win instead.
+"""
+import argparse, ctypes, fcntl, glob, os, select, socket, struct, subprocess, sys, time
+from collections import namedtuple
+from enum import IntEnum
+
+MICROSOFT = 0x045e
+BUS_HOST = 0x0019
+
+Device = namedtuple('Device', 'tray_pid bt_pid caps idlen name')
+DEVICES = {
+    'keyboard': Device(0x0c8f, 0x0c7a, 0x01, 0, 'Surface Pro Flex Keyboard'),
+    'pen': Device(0x0c8e, 0x0c0f, 0x03, 4, 'Surface Slim Pen 2'),
+}
+
+DBG = '/sys/kernel/debug/bluetooth/hci0/'
+NO_ADDR = '00:00:00:00:00:00'
+RPA_HOLD_SECONDS = 3600
+PAIR_TIMEOUT = 30
+REDOCK_TIMEOUT = 120
+PEN_ATTEMPTS = 3
+REPORT_SIZE = 64
+
+HCI_DEV_NONE = 0xffff
+HCI_CHANNEL_CONTROL = 3
+MGMT_HEADER = struct.Struct('<HHH')
+MGMT_REPLY = struct.Struct('<HHHHB')
+READ_INFO_REPLY = struct.Struct('<6sBHII')
+ADD_OOB_PARAMS = struct.Struct('<7s16s16s16s16s')
+OFF, ON = b'\x00', b'\x01'
+
+
+class Op(IntEnum):
+    READ_INFO = 0x0004
+    SET_POWERED = 0x0005
+    SET_BONDABLE = 0x0009
+    PAIR = 0x0019
+    CANCEL_PAIR = 0x001a
+    ADD_OOB = 0x0021
+    START_DISCOVERY = 0x0023
+    STOP_DISCOVERY = 0x0024
+
+
+class Event(IntEnum):
+    CMD_COMPLETE = 0x0001
+    CMD_STATUS = 0x0002
+
+
+class Status(IntEnum):
+    SUCCESS = 0x00
+    FAILED = 0x03
+    CONNECT_FAILED = 0x04
+    AUTH_FAILED = 0x05
+    BUSY = 0x0a
+    DISCONNECTED = 0x0e
+    ALREADY_PAIRED = 0x13
+
+
+class Addr(IntEnum):
+    LE_PUBLIC = 1
+    LE_RANDOM = 2
+
+
+class Report(IntEnum):
+    TRAY = 0x14
+    HOST_ADDR = 0x56
+    HOTKEY = 0x5c
+    IN_RANGE = 0x6e
+    OOB_KEY = 0x6f
+    CAPS = 0x70
+
+
+SETTING_PRIVACY = 1 << 13
+DISCOVERY_LE = 0x06
+NO_IO = 0x03
+ADDR_RANDOM = 0x01
+HOTKEY_PEN_OUT = b'\x09\x02'
+TRAY_ADDR = slice(1, 7)
+TRAY_FLAGS = 7
+TRAY_DOCKED = 0x02
+
+
+
+def boxed(*lines):
+    width = max(map(len, lines))
+    rule = '#' * (width + 6)
+    return '\n'.join([rule, *(f'#  {l:<{width}}  #' for l in lines), rule])
+
+
+PRIVACY_OFF = boxed(
+    '',
+    'ERROR: Bluetooth privacy is off. Pairing through the connector needs it:',
+    'without it the keyboard and pen never learn our identity and can\'t',
+    'reconnect. Enable it, then pair again:',
+    '',
+    "  sudo sed -i 's/^#*Privacy = .*/Privacy = device/' /etc/bluetooth/main.conf",
+    '  sudo systemctl restart bluetooth',
+    '',
+)
+
+
+class Mgmt:
+    def __init__(self):
+        self.s = socket.socket(socket.AF_BLUETOOTH, socket.SOCK_RAW | socket.SOCK_CLOEXEC,
+                               socket.BTPROTO_HCI)
+        sa = struct.pack('<HHH', socket.AF_BLUETOOTH, HCI_DEV_NONE, HCI_CHANNEL_CONTROL)
+        if ctypes.CDLL(None, use_errno=True).bind(self.s.fileno(), sa, len(sa)) < 0:
+            raise OSError(ctypes.get_errno(), 'mgmt bind')
+
+    def cmd(self, op, params=b'', timeout=10):
+        self.s.sendall(MGMT_HEADER.pack(op, 0, len(params)) + params)
+        end = time.time() + timeout
+        while (t := end - time.time()) > 0 and select.select([self.s], [], [], t)[0]:
+            d = self.s.recv(1024)
+            if len(d) < MGMT_REPLY.size:
+                continue
+            ev, idx, _, rop, status = MGMT_REPLY.unpack_from(d)
+            if (idx == 0 and rop == op and
+                    (ev == Event.CMD_COMPLETE or (ev == Event.CMD_STATUS and status))):
+                return status, d[MGMT_REPLY.size:]
+        return None, b''
+
+
+def bdaddr(text):
+    return bytes.fromhex(text.replace(':', ''))[::-1]
+
+
+def addr_str(raw):
+    return ':'.join(f'{b:02X}' for b in raw[::-1])
+
+
+def status_str(st):
+    if st is None:
+        return f'no connection in {PAIR_TIMEOUT} s'
+    try:
+        return Status(st).name.lower().replace('_', ' ')
+    except ValueError:
+        return hex(st)
+
+
+def dbg(name):
+    return open(DBG + name).read().strip()
+
+
+def set_dbg(name, value):
+    open(DBG + name, 'w').write(str(value))
+
+
+def bluetoothctl(*args):
+    return subprocess.run(['bluetoothctl', *args], stdin=subprocess.DEVNULL,
+                          capture_output=True, text=True, timeout=10).stdout
+
+
+def set_feature(fd, report):
+    hidiocsfeature = (3 << 30) | (len(report) << 16) | (ord('H') << 8) | 0x06
+    fcntl.ioctl(fd, hidiocsfeature, bytearray(report))
+
+
+def read_reports(fd, want=frozenset(), timeout=0.3):
+    got, end = {}, time.time() + timeout
+    while (t := end - time.time()) > 0 and not want <= got.keys():
+        if select.select([fd], [], [], t)[0]:
+            r = os.read(fd, REPORT_SIZE)
+            got.setdefault(r[0], r)
+    return got
+
+
+def wait_redock(fd):
+    read_reports(fd)
+    print('pen: lift the pen out of the tray')
+    got, out, end = {}, False, time.time() + REDOCK_TIMEOUT
+    while (t := end - time.time()) > 0 and select.select([fd], [], [], t)[0]:
+        r = os.read(fd, REPORT_SIZE)
+        docked = r[0] == Report.TRAY and r[TRAY_FLAGS] & TRAY_DOCKED
+        taken_out = ((r[0] == Report.HOTKEY and r[1:3] == HOTKEY_PEN_OUT)
+                     or (r[0] == Report.TRAY and not docked))
+        if not out and taken_out:
+            out = True
+            print('pen: now put it back in')
+        elif out and r[0] in (Report.IN_RANGE, Report.TRAY):
+            got[r[0]] = r
+            tray = got.get(Report.TRAY)
+            if Report.IN_RANGE in got and tray and tray[TRAY_FLAGS] & TRAY_DOCKED:
+                return got
+    print('pen: no re-dock seen')
+    return {}
+
+
+def private_address(mgmt, local):
+    irks = {l.split()[0] for l in open(DBG + 'identity_resolving_keys')}
+    stale = [l.split()[0] for l in open(DBG + 'resolv_list')
+             if l.split()[0] not in irks | {local}]
+    if stale:
+        print(f'stale resolving list entries {", ".join(stale)}: restarting the adapter')
+        mgmt.cmd(Op.SET_POWERED, OFF)
+        mgmt.cmd(Op.SET_POWERED, ON)
+
+    if dbg('random_address') == NO_ADDR:
+        mgmt.cmd(Op.START_DISCOVERY, bytes([DISCOVERY_LE]))
+        end = time.time() + 5
+        while dbg('random_address') == NO_ADDR and time.time() < end:
+            time.sleep(0.1)
+        mgmt.cmd(Op.STOP_DISCOVERY, bytes([DISCOVERY_LE]))
+    if (rpa := dbg('random_address')) == NO_ADDR:
+        sys.exit('the adapter has no private address')
+    return rpa
+
+
+def set_device(addr, prop, sig, value):
+    path = '/org/bluez/hci0/dev_' + addr.replace(':', '_')
+    subprocess.run(['busctl', 'set-property', 'org.bluez', path, 'org.bluez.Device1',
+                    prop, sig, value], capture_output=True, timeout=10)
+
+
+def unpair(which):
+    dev = DEVICES[which]
+    modalias = f'v{MICROSOFT:04X}p{dev.bt_pid:04X}'
+    addrs = set()
+    for line in bluetoothctl('devices').splitlines():
+        a = line.split()[1] if line.startswith('Device ') else None
+        if a and (dev.name in line or modalias in bluetoothctl('info', a)):
+            addrs.add(a)
+    for a in sorted(addrs):
+        bluetoothctl('remove', a)
+        print(f'{which}: removed {a}')
+    if not addrs:
+        print(f'{which}: no bond to remove')
+
+
+def pair(mgmt, which, rpa):
+    dev = DEVICES[which]
+    hid_id = f'{BUS_HOST:04X}:{MICROSOFT:04X}:{dev.tray_pid:04X}'
+    nodes = glob.glob(f'/sys/bus/hid/devices/{hid_id}.*/hidraw/hidraw*')
+    if not nodes:
+        print(f'{which}: no {hid_id} HID device; is the keyboard attached?')
+        return False
+    fd = os.open('/dev/' + os.path.basename(nodes[0]), os.O_RDWR)
+    read_reports(fd)
+    set_feature(fd, bytes([Report.HOST_ADDR]) + bdaddr(rpa) + bytes([ADDR_RANDOM]))
+    set_feature(fd, bytes([Report.CAPS, dev.caps]))
+
+    for _ in range(PEN_ATTEMPTS if which == 'pen' else 1):
+        got = wait_redock(fd) if which == 'pen' else read_reports(fd, {Report.IN_RANGE}, 3)
+        if Report.IN_RANGE not in got:
+            continue
+        r = got[Report.IN_RANGE]
+        ident = r[1:7 + dev.idlen]
+        random = r[7 + dev.idlen] & ADDR_RANDOM
+        addr = addr_str(got[Report.TRAY][TRAY_ADDR] if which == 'pen' else ident[dev.idlen:])
+        target = bdaddr(addr) + bytes([Addr.LE_RANDOM if random else Addr.LE_PUBLIC])
+        tk = os.urandom(16)
+        print(f'{which}: {addr}')
+
+        mgmt.cmd(Op.ADD_OOB, ADD_OOB_PARAMS.pack(target, b'', tk, b'', b''))
+        os.write(fd, bytes([Report.OOB_KEY]) + ident + bytes([random]) + tk)
+        mgmt.cmd(Op.CANCEL_PAIR, target)
+        st, _ = mgmt.cmd(Op.PAIR, target + bytes([NO_IO]), timeout=PAIR_TIMEOUT)
+        if st is None:
+            mgmt.cmd(Op.CANCEL_PAIR, target)
+        print(f'{which}: pair {status_str(st)}')
+        if st == Status.SUCCESS:
+            set_device(addr, 'Trusted', 'b', 'true')
+            set_device(addr, 'Alias', 's', dev.name)
+            print(f'{which}: paired and trusted')
+            return True
+        if st == Status.ALREADY_PAIRED:
+            print(f'{which}: run "sp11-bt-pair unpair {which}" first')
+        if st is not None:
+            return False
+    print(f'{which}: not paired')
+    return False
+
+
+def main(action, which):
+    mgmt = Mgmt()
+    st, info = mgmt.cmd(Op.READ_INFO)
+    addr, _, _, _, settings = READ_INFO_REPLY.unpack_from(info)
+    if action == 'unpair':
+        for w in which:
+            unpair(w)
+        return
+    if st or not settings & SETTING_PRIVACY:
+        sys.exit(PRIVACY_OFF)
+    mgmt.cmd(Op.SET_BONDABLE, ON)
+    saved = dbg('rpa_timeout')
+    set_dbg('rpa_timeout', RPA_HOLD_SECONDS)
+    try:
+        rpa = private_address(mgmt, addr_str(addr).lower())
+        print(f'host address for the tray: {rpa}')
+        ok = [pair(mgmt, w, rpa) for w in which]
+    finally:
+        set_dbg('rpa_timeout', saved)
+    sys.exit(0 if all(ok) else 1)
+
+
+if __name__ == '__main__':
+    p = argparse.ArgumentParser(description=__doc__,
+                                formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument('action', choices=['pair', 'unpair'],
+                   help='pair: the pen needs lifting out and putting back when asked')
+    p.add_argument('devices', nargs='*', choices=list(DEVICES),
+                   help='keyboard and/or pen (default: both)')
+    args = p.parse_args()
+    if os.geteuid() != 0:
+        os.execvp('sudo', ['sudo', sys.executable, '-I', os.path.abspath(__file__), *sys.argv[1:]])
+    sys.stdout.reconfigure(line_buffering=True)
+    main(args.action, args.devices or list(DEVICES))

@@ -1,0 +1,189 @@
+#!/usr/bin/python3 -I
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Based on bt-ble-from-windows.py by surox (dwhinham/archiso-aarch64-sp11#44).
+"""Import the Surface Pro Flex Keyboard and Slim Pen 2 bonds Windows made, for dual boot.
+
+Linux must use the Windows Bluetooth address, the factory one set as BT_MAC in
+/etc/sp11-mac.conf, with Privacy = off in /etc/bluetooth/main.conf. Shut Windows
+down fully first. bluetoothd is restarted. To pair natively, use sp11-bt-pair.
+"""
+import argparse, ctypes, glob, os, re, select, shutil, socket, struct, subprocess, sys, time
+
+import hivex
+
+NAMES = {'keyboard': 'Surface Pro Flex Keyboard', 'pen': 'Surface Slim Pen 2'}
+BLUEZ = '/var/lib/bluetooth'
+HID_SERVICE = '00001812-0000-1000-8000-00805f9b34fb'
+BTHPORT = 'Services\\BTHPORT\\Parameters'
+HIVE_GLOB = '/[Ww]indows/[Ss]ystem32/[Cc]onfig/SYSTEM'
+HCI_DEV_NONE = 0xffff
+HCI_CHANNEL_CONTROL = 3
+MGMT_HEADER = struct.Struct('<HHH')
+MGMT_REPLY = struct.Struct('<HHHHB')
+READ_INFO_REPLY = struct.Struct('<6sBHII')
+READ_INFO = 0x0004
+CMD_COMPLETE = 0x0001
+SETTING_PRIVACY = 1 << 13
+
+REG_EXPORT = r"""
+Without access to the Windows partition (e.g. BitLocker), export the keys in
+Windows from an administrator PowerShell, then copy C:\bt-keys.reg to Linux:
+
+  schtasks /create /tn ExportBT /ru SYSTEM /sc once /st 00:00 /f /tr "reg export HKLM\SYSTEM\CurrentControlSet\Services\BTHPORT\Parameters C:\bt-keys.reg /y"
+  schtasks /run /tn ExportBT; Start-Sleep 3; schtasks /delete /tn ExportBT /f
+
+The export holds every Bluetooth key on the machine: delete both copies after.
+"""
+
+
+def addr(key):
+    return ':'.join(key[i:i + 2] for i in range(0, 12, 2)).upper()
+
+
+def key(addr):
+    return addr.replace(':', '').lower()
+
+
+def le(v, name, default=0):
+    return int.from_bytes(v[name], 'little') if name in v else default
+
+
+def controller_info():
+    s = socket.socket(socket.AF_BLUETOOTH, socket.SOCK_RAW | socket.SOCK_CLOEXEC,
+                      socket.BTPROTO_HCI)
+    sa = struct.pack('<HHH', socket.AF_BLUETOOTH, HCI_DEV_NONE, HCI_CHANNEL_CONTROL)
+    if ctypes.CDLL(None, use_errno=True).bind(s.fileno(), sa, len(sa)) < 0:
+        raise OSError(ctypes.get_errno(), 'mgmt bind')
+    s.sendall(MGMT_HEADER.pack(READ_INFO, 0, 0))
+    end = time.time() + 5
+    while select.select([s], [], [], max(0, end - time.time()))[0]:
+        d = s.recv(1024)
+        if len(d) < MGMT_REPLY.size + READ_INFO_REPLY.size:
+            continue
+        if MGMT_REPLY.unpack_from(d) == (CMD_COMPLETE, 0, len(d) - MGMT_HEADER.size, READ_INFO, 0):
+            raw, _, _, _, settings = READ_INFO_REPLY.unpack_from(d, MGMT_REPLY.size)
+            return addr(raw[::-1].hex()), bool(settings & SETTING_PRIVACY)
+    sys.exit('no Bluetooth controller')
+
+
+def from_hive(path):
+    with open(path, 'rb') as f:
+        header = f.read(12)
+    if header[4:8] != header[8:12]:
+        sys.exit(f'{path}: has unsaved changes; shut Windows down fully')
+    h = hivex.Hivex(path)
+
+    def node(path):
+        n = h.root()
+        for name in path.split('\\'):
+            n = h.node_get_child(n, name)
+        return n
+
+    def children(n):
+        return {h.node_name(c).lower(): c for c in h.node_children(n)}
+
+    def values(n):
+        return {h.value_key(v): h.value_value(v)[1] for v in h.node_values(n)}
+
+    base = 'ControlSet%03d\\' % h.value_dword(h.node_get_value(node('Select'), 'Current')) + BTHPORT
+    bonds = {a: {d: values(k) for d, k in children(ak).items()}
+             for a, ak in children(node(base + '\\Keys')).items()}
+    devices = {d: values(k) for d, k in children(node(base + '\\Devices')).items()}
+    return bonds, devices
+
+
+def from_reg(path):
+    raw = open(path, 'rb').read()
+    text = raw.decode('utf-16') if raw[:2] in (b'\xff\xfe', b'\xfe\xff') else raw.decode('utf-8-sig')
+    bonds, devices, vals = {}, {}, None
+    for line in re.sub(r'\\\r?\n\s*', '', text).splitlines():
+        if line.startswith('['):
+            vals = {}
+            if m := re.search(r'\\Keys\\(\w{12})\\(\w{12})]$', line):
+                bonds.setdefault(m[1].lower(), {})[m[2].lower()] = vals
+            elif m := re.search(r'\\Devices\\(\w{12})]$', line):
+                devices[m[1].lower()] = vals
+        elif vals is not None and (m := re.match(r'"([^"]*)"=(dword|hex(?:\(\w+\))?):(.*)', line)):
+            data = m[3].replace(',', '').strip()
+            vals[m[1]] = int(data, 16).to_bytes(4, 'little') if m[2] == 'dword' else bytes.fromhex(data)
+    if not bonds:
+        sys.exit(f'{path}: no Bluetooth keys; export it as SYSTEM')
+    return bonds, devices
+
+
+def find_hive():
+    for line in open('/proc/self/mounts'):
+        for path in glob.glob(line.split()[1].replace('\\040', ' ') + HIVE_GLOB):
+            return path
+    sys.exit('no mounted Windows partition: mount it, or pass --hive or --reg')
+
+
+def info_file(name, v):
+    rand, ediv, mitm = le(v, 'ERand'), le(v, 'EDIV'), le(v, 'AuthReq') & 4
+    auth = (3 if mitm else 2) if rand == ediv == 0 else (1 if mitm else 0)
+    s = ['[General]', f'Name={name}',
+         f'AddressType={"public" if le(v, "AddressType", 1) == 0 else "static"}',
+         'SupportedTechnologies=LE;', f'Services={HID_SERVICE};', 'Trusted=true', 'Blocked=false', '']
+    if 'IRK' in v:
+        s += ['[IdentityResolvingKey]', f'Key={v["IRK"][::-1].hex().upper()}', '']
+    s += ['[LongTermKey]', f'Key={v["LTK"].hex().upper()}', f'Authenticated={auth}',
+          f'EncSize={le(v, "KeyLength") or 16}', f'EDiv={ediv}', f'Rand={rand}', '']
+    return '\n'.join(s)
+
+
+def write_bonds(local, files):
+    subprocess.run(['systemctl', 'stop', 'bluetooth'], check=True)
+    try:
+        for info in glob.glob(f'{BLUEZ}/{local}/*/info'):
+            if any(f'Name={name}\n' in open(info).read() for name in files):
+                shutil.rmtree(os.path.dirname(info))
+        for name, (dev, text) in files.items():
+            d = f'{BLUEZ}/{local}/{dev}'
+            os.makedirs(d, mode=0o700, exist_ok=True)
+            with open(os.open(d + '/info', os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), 'w') as f:
+                f.write(text)
+            print(f'{name}: imported {dev}')
+    finally:
+        subprocess.run(['systemctl', 'start', 'bluetooth'], check=True)
+
+
+def main(which, hive, reg):
+    src = reg or hive or find_hive()
+    print(f'reading {src}')
+    bonds, devices = from_reg(src) if reg else from_hive(src)
+    local, privacy = controller_info()
+    if key(local) not in bonds:
+        sys.exit(f'Linux uses adapter address {local}; Windows uses '
+                 f'{", ".join(map(addr, bonds))}. Set BT_MAC in /etc/sp11-mac.conf to it.')
+    if privacy:
+        sys.exit('Bluetooth privacy is on. Windows connects from its public address, so '
+                 'set Privacy = off in /etc/bluetooth/main.conf and restart bluetooth.')
+
+    ours = bonds[key(local)]
+    names = {d: v.get('Name', b'').split(b'\0')[0].decode('utf-8', 'replace')
+             for d, v in devices.items()}
+    files = {}
+    for w in which:
+        dev = next((d for d in ours if names.get(d) == NAMES[w]), None)
+        if dev:
+            files[NAMES[w]] = (addr(dev), info_file(NAMES[w], ours[dev]))
+        else:
+            print(f'{w}: Windows has no bond; pair it in Windows first')
+    if not files:
+        sys.exit(1)
+    write_bonds(local, files)
+
+
+if __name__ == '__main__':
+    p = argparse.ArgumentParser(description=__doc__, epilog=REG_EXPORT,
+                                formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument('devices', nargs='*', choices=list(NAMES),
+                   help='keyboard and/or pen (default: both)')
+    src = p.add_mutually_exclusive_group()
+    src.add_argument('--hive', metavar='PATH',
+                     help='Windows SYSTEM hive (default: found on a mounted Windows partition)')
+    src.add_argument('--reg', metavar='PATH', help='.reg export of the Bluetooth keys (see below)')
+    args = p.parse_args()
+    if os.geteuid() != 0:
+        os.execvp('sudo', ['sudo', sys.executable, '-I', os.path.abspath(__file__), *sys.argv[1:]])
+    main(args.devices or list(NAMES), args.hive, args.reg)
